@@ -66,13 +66,23 @@ export const nodeMeta: Record<string, { icon: string; tone: string; caption: str
 export const getNodeMeta = (type?: string) =>
   nodeMeta[type || ''] || { icon: 'FN', tone: 'node-tone-slate', caption: 'Workflow node' }
 
+const agentToolLabels: Record<string, string> = {
+  read_current_input: '读取输入',
+  knowledge_retrieve: '知识检索',
+  memory_retrieve: '召回记忆',
+  memory_write: '写入记忆',
+  image_generate: '图片生成',
+  video_generate: '视频生成',
+  vision_analyze: '视觉质检',
+}
+
 export const getToolLabels = (tools: string[]) => {
   const labels: string[] = []
   if (tools.includes('web_search') || tools.includes('web_fetch')) {
     labels.push('联网搜索')
   }
-  if (tools.includes('memory_write')) {
-    labels.push('写入记忆')
+  for (const [value, label] of Object.entries(agentToolLabels)) {
+    if (tools.includes(value)) labels.push(label)
   }
   return labels
 }

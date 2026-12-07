@@ -296,7 +296,7 @@
                 @change="(values: any) => (llmConfig.tools = (values as string[]).map(String))"
               />
               <div class="workflow-field-hint">
-                写入记忆用于让 ReAct 在需要时保存稳定结论。
+                工具会在每一轮由 Agent 自主决定是否调用；知识库工具需先在节点中配置知识库。
               </div>
             </a-form-item>
 
@@ -309,7 +309,7 @@
                 :options="mcpToolOptions"
               />
               <div class="workflow-field-hint">
-                MCP 工具作为大模型节点的可选工具组件使用；可在顶部“MCP 工具”中添加 Agent Plan 联网搜索。
+                选择联网搜索类 MCP 工具后，Agent 会自动获得 web_search / web_fetch 能力；可在顶部“MCP 工具”中添加 Agent Plan 联网搜索。
               </div>
             </a-form-item>
 
@@ -1251,7 +1251,7 @@ interface WorkflowCanvasData {
 const normalizeAgentToolSelection = (tools: string[]) => {
   const normalized = new Set<string>()
   tools.forEach((tool) => {
-    if (tool === 'memory_retrieve') return
+    // web_search / web_fetch 由下方 MCP 工具选择动态派生，避免残留失效配置
     if (tool === 'web_search' || tool === 'web_fetch') return
     normalized.add(tool)
   })
@@ -1260,13 +1260,10 @@ const normalizeAgentToolSelection = (tools: string[]) => {
 
 const expandAgentToolSelection = (tools: string[]) => {
   const expanded = new Set<string>()
-  tools.forEach((tool) => {
-    if (tool === 'memory_retrieve') return
-    expanded.add(tool)
-    if (tool === 'web_search') {
-      expanded.add('web_fetch')
-    }
-  })
+  tools.forEach((tool) => expanded.add(tool))
+  if (expanded.has('web_search')) {
+    expanded.add('web_fetch')
+  }
   return Array.from(expanded)
 }
 
@@ -2189,7 +2186,15 @@ const isAgentPlanNode = computed(() =>
   ].includes(selectedNodeType.value)
 )
 const selectedNodeProvider = computed(() => resolveSelectedNodeProvider(selectedNode.value))
-const agentToolOptions = [{ label: '写入记忆', value: 'memory_write' }]
+const agentToolOptions = [
+  { label: '读取当前输入', value: 'read_current_input' },
+  { label: '检索知识库', value: 'knowledge_retrieve' },
+  { label: '召回记忆', value: 'memory_retrieve' },
+  { label: '写入记忆', value: 'memory_write' },
+  { label: '图片生成', value: 'image_generate' },
+  { label: '视频生成', value: 'video_generate' },
+  { label: '视觉质检', value: 'vision_analyze' },
+]
 
 const availableLlmConfigs = computed(() =>
   isGenericLlmNode.value || isLegacyReActNode.value

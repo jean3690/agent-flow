@@ -579,6 +579,9 @@ export class ExecutorRegistry {
       memory_write: ['写入长期记忆', '{"content":"string"}'],
       web_search: ['联网搜索', '{"query":"string"}'],
       web_fetch: ['抓取网页', '{"url":"string"}'],
+      image_generate: ['生成图片，返回图片 URL', '{"prompt":"string","size":"string"}'],
+      video_generate: ['生成视频，返回视频 URL', '{"prompt":"string","duration":5}'],
+      vision_analyze: ['对图片或视频做视觉质检', '{"imageUrl":"string","criteria":"string"}'],
       read_current_input: ['读取当前输入', '{}'],
       load_skill_detail: ['加载技能详情', '{"skill_name":"string"}'],
       load_skill_reference: ['加载技能参考文档', '{"skill_name":"string","reference_name":"string"}'],
@@ -682,6 +685,68 @@ export class ExecutorRegistry {
           pages.push({ url: String(url), content: String(response.data).slice(0, 8000) });
         }
         return { pages, content: pages.map((page) => `URL: ${page.url}\n${page.content}\n\n`).join('').trim(), citations: pages.map((page) => page.url) };
+      }
+      case 'image_generate': {
+        const prompt = text(arguments_.prompt) || text(arguments_.query);
+        if (!prompt) return { error: '缺少 prompt' };
+        const config = await this.plan.resolveImage(data);
+        this.plan.validate(config, '图片生成');
+        const result = await this.media.generateImage(
+          config,
+          prompt,
+          text(arguments_.referenceImageUrl),
+          text(arguments_.size) || '2K',
+        );
+        const timestamp = Date.now();
+        const persisted: string[] = [];
+        for (let i = 0; i < result.imageUrls.length; i++) {
+          persisted.push(await this.media.persistImage(result.imageUrls[i], `images/agent-${timestamp}-${i}.png`));
+        }
+        return { imageUrl: persisted[0] || null, imageUrls: persisted, prompt, model: config.model };
+      }
+      case 'video_generate': {
+        const prompt = text(arguments_.prompt) || text(arguments_.query);
+        if (!prompt) return { error: '缺少 prompt' };
+        const config = await this.plan.resolve(data, 'video');
+        this.plan.validate(config, '视频生成');
+        const taskId = await this.plan.createVideoTask(
+          config,
+          prompt,
+          text(arguments_.referenceImageUrl),
+          toInt(arguments_.duration, 5) ?? 5,
+          text(arguments_.resolution),
+          text(arguments_.ratio),
+        );
+        if (!taskId) return { error: '视频生成接口未返回 taskId' };
+        let task: any = { status: 'running' };
+        for (let i = 0; i < 60; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          task = await this.plan.getVideoTask(config, taskId);
+          if (/success|succeed|completed/i.test(task.status || '')) break;
+          if (/fail|error|cancel/i.test(task.status || '')) {
+            return { taskId, status: task.status, error: '视频生成失败' };
+          }
+        }
+        if (!task.videoUrl) return { taskId, status: task.status, error: '视频生成超时或未返回 videoUrl' };
+        const url = await this.media.persistVideo(task.videoUrl, `videos/agent-${taskId}.mp4`);
+        return { taskId, status: 'succeeded', videoUrl: url, coverUrl: task.coverUrl, model: config.model };
+      }
+      case 'vision_analyze': {
+        const imageUrl = text(arguments_.imageUrl);
+        const videoUrl = text(arguments_.videoUrl);
+        if (!imageUrl && !videoUrl) return { error: '缺少 imageUrl 或 videoUrl' };
+        const config = await this.plan.resolve(data, 'vision');
+        this.plan.validate(config, '视觉质检');
+        const criteria = text(arguments_.criteria) || '判断素材是否满足要求，给出问题列表和 0-100 分。';
+        const prompt = `请对下面的视觉素材做质检。\n质检要求：${criteria}\n图片 URL：${imageUrl || ''}\n视频 URL：${videoUrl || ''}\n\n请用中文返回简洁结论，包含：描述、分数、问题列表、是否通过。`;
+        const response = await this.llm.chat(config.provider, config.apiUrl!, config.apiKey!, config.model!, 0.2, [{ role: 'user', content: prompt }]);
+        const passed = !response.content.includes('不通过');
+        return {
+          description: response.content,
+          score: passed ? 85 : 60,
+          issues: passed ? [] : [response.content],
+          pass: passed,
+        };
       }
       default: throw new Error(`不支持的 Agent 工具: ${name}`);
     }

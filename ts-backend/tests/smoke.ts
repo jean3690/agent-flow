@@ -61,12 +61,27 @@ async function main(): Promise<void> {
   child.stderr?.on('data', (chunk) => process.stderr.write(`[server] ${chunk}`));
 
     const stub = http.createServer((req, res) => {
-      req.resume();
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
+        let payload: any = {};
+        try { payload = JSON.parse(body); } catch { /* ignore */ }
+        const promptText = (payload.messages || []).map((item: any) => String(item.content || '')).join('\n');
+        let content = JSON.stringify({ action: 'final_answer', reasoningSummary: 'done', finalAnswer: 'agent-ok' });
+        if (promptText.includes('请对下面的视觉素材做质检')) {
+          content = '素材清晰，符合要求，通过。';
+        } else if (promptText.includes('vision_analyze') && promptText.includes('"previousSteps":[]')) {
+          content = JSON.stringify({
+            action: 'tool_call',
+            reasoningSummary: '检查图片',
+            toolName: 'vision_analyze',
+            toolInput: { imageUrl: 'https://example.com/a.png', criteria: '画面是否清晰' },
+          });
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           id: 'stub', object: 'chat.completion', created: 1, model: 'stub',
-          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify({ action: 'final_answer', reasoningSummary: 'done', finalAnswer: 'agent-ok' }) }, finish_reason: 'stop' }],
+          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 5, completion_tokens: 6, total_tokens: 11 },
         }));
       });
@@ -216,6 +231,48 @@ async function main(): Promise<void> {
     const agentResult = agentExecuted.json?.data || {};
     check('agent node executes without tools', agentResult.status === 'SUCCESS' && JSON.parse(agentResult.outputData || '{}').output === 'agent-ok', agentExecuted.text.slice(0, 400));
     await request('DELETE', `/api/workflows/${agentId}`, undefined, token);
+
+    const visionFlow = {
+      nodes: [
+        { id: 'vi', type: 'input', data: { type: 'input' } },
+        {
+          id: 'vg',
+          type: 'react_agent',
+          data: {
+            type: 'react_agent',
+            provider: 'deepseek',
+            apiUrl: `http://127.0.0.1:${stubPort}`,
+            apiKey: 'stub-key',
+            model: 'stub',
+            prompt: '{{q}}',
+            inputParams: [{ name: 'q', type: 'reference', referenceNode: 'vi.input' }],
+            agentStrategy: 'react',
+            maxSteps: 3,
+            tools: ['vision_analyze'],
+          },
+        },
+        { id: 'vo', type: 'output', data: { type: 'output' } },
+      ],
+      edges: [
+        { id: 've1', source: 'vi', target: 'vg' },
+        { id: 've2', source: 'vg', target: 'vo' },
+      ],
+    };
+    const visionCreated = await request('POST', '/api/workflows', { name: 'smoke-agent-vision', flowData: JSON.stringify(visionFlow) }, token);
+    const visionId = visionCreated.json?.data?.id;
+    const visionExecuted = await request('POST', `/api/workflows/${visionId}/execute`, { inputData: 'check' }, token);
+    const visionResult = visionExecuted.json?.data || {};
+    const visionNode = (visionResult.nodeResults || []).find((item: any) => item.nodeId === 'vg');
+    const visionOutput = visionNode ? JSON.parse(visionNode.output || '{}') : {};
+    check(
+      'agent calls vision tool',
+      visionResult.status === 'SUCCESS' &&
+        visionOutput.output === 'agent-ok' &&
+        visionOutput.toolTrace?.[0]?.toolName === 'vision_analyze' &&
+        visionOutput.toolTrace?.[0]?.observation?.pass === true,
+      visionExecuted.text.slice(0, 600),
+    );
+    await request('DELETE', `/api/workflows/${visionId}`, undefined, token);
 
     const deleted = await request('DELETE', `/api/workflows/${workflowId}`, undefined, token);
     check('delete workflow', deleted.json?.code === 200);
