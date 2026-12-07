@@ -70,6 +70,13 @@ async function main(): Promise<void> {
         let content = JSON.stringify({ action: 'final_answer', reasoningSummary: 'done', finalAnswer: 'agent-ok' });
         if (promptText.includes('请对下面的视觉素材做质检')) {
           content = '素材清晰，符合要求，通过。';
+        } else if (promptText.includes('"goal":"loop"')) {
+          content = JSON.stringify({
+            action: 'tool_call',
+            reasoningSummary: '继续循环',
+            toolName: 'read_current_input',
+            toolInput: {},
+          });
         } else if (promptText.includes('vision_analyze') && promptText.includes('"previousSteps":[]')) {
           content = JSON.stringify({
             action: 'tool_call',
@@ -273,6 +280,79 @@ async function main(): Promise<void> {
       visionExecuted.text.slice(0, 600),
     );
     await request('DELETE', `/api/workflows/${visionId}`, undefined, token);
+
+    const nativeCreated = await request('POST', '/api/workflows', {
+      name: 'smoke-agent-vision-langgraph',
+      flowData: JSON.stringify(visionFlow),
+      engineType: 'langgraph',
+    }, token);
+    const nativeId = nativeCreated.json?.data?.id;
+    const nativeExecuted = await request('POST', `/api/workflows/${nativeId}/execute`, { inputData: 'check' }, token);
+    const nativeResult = nativeExecuted.json?.data || {};
+    const nativeNode = (nativeResult.nodeResults || []).find((item: any) => item.nodeId === 'vg');
+    const nativeOutput = nativeNode ? JSON.parse(nativeNode.output || '{}') : {};
+    check(
+      'langgraph agent runs native react subgraph',
+      nativeResult.status === 'SUCCESS' &&
+        nativeOutput.output === 'agent-ok' &&
+        nativeOutput.toolTrace?.[0]?.toolName === 'vision_analyze' &&
+        nativeOutput.toolTrace?.[0]?.observation?.pass === true,
+      nativeExecuted.text.slice(0, 600),
+    );
+    const nativeStream = await fetch(`${base}/api/workflows/${nativeId}/execute/stream?inputData=check&token=${token}`);
+    const nativeStreamText = await nativeStream.text();
+    check(
+      'langgraph agent streams react steps',
+      nativeStreamText.includes('ReAct 第 1 步决策') && nativeStreamText.includes('ReAct 工具调用: vision_analyze'),
+      nativeStreamText.slice(0, 600),
+    );
+    await request('DELETE', `/api/workflows/${nativeId}`, undefined, token);
+
+    const loopFlow = {
+      nodes: [
+        { id: 'li', type: 'input', data: { type: 'input' } },
+        {
+          id: 'lg',
+          type: 'react_agent',
+          data: {
+            type: 'react_agent',
+            provider: 'deepseek',
+            apiUrl: `http://127.0.0.1:${stubPort}`,
+            apiKey: 'stub-key',
+            model: 'stub',
+            prompt: 'loop',
+            agentStrategy: 'react',
+            maxSteps: 2,
+            tools: ['read_current_input'],
+          },
+        },
+        { id: 'lo', type: 'output', data: { type: 'output' } },
+      ],
+      edges: [
+        { id: 'le1', source: 'li', target: 'lg' },
+        { id: 'le2', source: 'lg', target: 'lo' },
+      ],
+    };
+    const loopCreated = await request('POST', '/api/workflows', {
+      name: 'smoke-agent-loop-langgraph',
+      flowData: JSON.stringify(loopFlow),
+      engineType: 'langgraph',
+    }, token);
+    const loopId = loopCreated.json?.data?.id;
+    const loopExecuted = await request('POST', `/api/workflows/${loopId}/execute`, { inputData: 'go' }, token);
+    const loopResult = loopExecuted.json?.data || {};
+    const loopNode = (loopResult.nodeResults || []).find((item: any) => item.nodeId === 'lg');
+    const loopOutput = loopNode ? JSON.parse(loopNode.output || '{}') : {};
+    check(
+      'langgraph agent stops at max steps',
+      loopResult.status === 'SUCCESS' &&
+        loopOutput.maxStepsReached === true &&
+        loopOutput.stopReason === 'max_steps' &&
+        loopOutput.steps === 2 &&
+        String(loopOutput.output).includes('达到最大 ReAct 步数限制'),
+      loopExecuted.text.slice(0, 600),
+    );
+    await request('DELETE', `/api/workflows/${loopId}`, undefined, token);
 
     const deleted = await request('DELETE', `/api/workflows/${workflowId}`, undefined, token);
     check('delete workflow', deleted.json?.code === 200);

@@ -26,48 +26,37 @@
 
 ## 阶段二：LangGraph 原生 Agent 状态机
 
-当需要把每一轮 ReAct 都变成可视化、可恢复、可断点调试的图状态时，再升级到 LangGraph 条件边。
+状态：TypeScript 后端已落地。DAG 引擎仍使用节点内循环；`engineType=langgraph` 的工作流会把 ReAct 节点展开为原生状态图子图。
 
-建议图结构：
+实现入口：
+
+- `ts-backend/src/engine/executors.ts`：`executeInGraph()` 识别 ReAct 节点并调用 `runReActGraph()`。
+- `ts-backend/src/engine/graph.ts`：工作流节点统一通过 `executeInGraph()` 执行，ReAct 节点内部是独立子图。
+
+实际图结构：
 
 ```text
 START -> agent_decide
-agent_decide -- tool --> tool_execute
 agent_decide -- final --> END
-agent_decide -- max_steps --> END
-tool_execute -> agent_decide
+agent_decide -- tool --> tool_execute
+tool_execute -- max_steps --> END
+tool_execute -- continue --> agent_decide
 ```
 
-第二阶段应新增状态字段：
+状态字段：
 
-- `messages`
-- `stepCount`
+- `goal` / `currentInput`
+- `stepCount` / `maxSteps`
 - `pendingToolCall`
-- `observations`
 - `toolTrace`
-- `finalAnswer`
-- `stopReason`
+- `finalAnswer` / `stopReason`
+- `inputTokens` / `outputTokens` / `totalTokens`
 
-此时使用 LangGraph4J 的 `addConditionalEdges` 和 `AsyncEdgeAction` 做路由判断：
+路由原则：
 
-```java
-graph.addConditionalEdges(
-        "agent_decide",
-        AsyncEdgeAction.edge_async(state -> {
-            if (hasFinalAnswer(state)) {
-                return "final";
-            }
-            if (reachMaxSteps(state)) {
-                return "max_steps";
-            }
-            return "tool";
-        }),
-        Map.of(
-                "tool", "tool_execute",
-                "final", StateGraph.END,
-                "max_steps", StateGraph.END
-        )
-);
-```
+- `agent_decide` 只负责调用模型并解析 `tool_call` / `final_answer`，不执行工具。
+- `tool_execute` 只负责执行工具并记录观察结果，不调用模型。
+- 达到 `maxSteps` 时先执行完当前工具，再以 `stopReason=max_steps` 结束，行为与阶段一循环保持一致。
+- 每一轮决策和工具调用都会通过 `NODE_PROGRESS` SSE 事件回传，前端调试抽屉可逐轮看到执行轨迹。
 
-原则：`EdgeAction` 只负责路由，不负责执行模型或工具。模型决策放在 `agent_decide` 节点，工具调用放在 `tool_execute` 节点。
+后续可在此基础上接入 LangGraph checkpointer，实现跨请求的逐轮断点恢复；当前断点续跑仍只覆盖 DAG 引擎。

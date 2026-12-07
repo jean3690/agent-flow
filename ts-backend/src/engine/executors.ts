@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import axios from 'axios';
 import { AppDataSource } from '../database/data-source';
 import { LLMGlobalConfig } from '../database/entities';
@@ -91,6 +92,23 @@ function conditionEval(actual: any, operator: string | null, expected: any): boo
     default: return false;
   }
 }
+
+const AgentGraphState = Annotation.Root({
+  goal: Annotation<string>({ reducer: (_previous, next) => next, default: () => '' }),
+  currentInput: Annotation<Record<string, any>>({ reducer: (_previous, next) => next, default: () => ({}) }),
+  stepCount: Annotation<number>({ reducer: (_previous, next) => next, default: () => 0 }),
+  maxSteps: Annotation<number>({ reducer: (_previous, next) => next, default: () => 5 }),
+  pendingToolCall: Annotation<any>({ reducer: (_previous, next) => next, default: () => null }),
+  toolTrace: Annotation<any[]>({
+    reducer: (previous, next) => [...(previous || []), ...(next || [])],
+    default: () => [],
+  }),
+  finalAnswer: Annotation<string | null>({ reducer: (_previous, next) => next, default: () => null }),
+  stopReason: Annotation<string | null>({ reducer: (_previous, next) => next, default: () => null }),
+  inputTokens: Annotation<number>({ reducer: (previous, next) => (previous || 0) + (next || 0), default: () => 0 }),
+  outputTokens: Annotation<number>({ reducer: (previous, next) => (previous || 0) + (next || 0), default: () => 0 }),
+  totalTokens: Annotation<number>({ reducer: (previous, next) => (previous || 0) + (next || 0), default: () => 0 }),
+});
 
 @Injectable()
 export class ExecutorRegistry {
@@ -499,7 +517,27 @@ export class ExecutorRegistry {
       : '';
   }
 
-  private async runReAct(node: FlowNode, input: ExecuteResult, progress?: Progress): Promise<ExecuteResult> {
+  isReActNode(node: FlowNode): boolean {
+    return node.type === 'react_agent' || this.isReactEnabled(node.data || {});
+  }
+
+  /**
+   * LangGraph 引擎入口：ReAct 节点使用原生状态图子图执行，
+   * 其余节点沿用原有执行器。
+   */
+  async executeInGraph(node: FlowNode, input: ExecuteResult, progress?: Progress): Promise<ExecuteResult> {
+    if (this.isReActNode(node)) return this.runReActGraph(node, input, progress);
+    return this.get(node.type)(node, input, progress);
+  }
+
+  private async prepareReAct(node: FlowNode, input: ExecuteResult): Promise<{
+    data: Record<string, any>;
+    config: any;
+    goal: string;
+    maxSteps: number;
+    toolNames: string[];
+    systemPrompt: string;
+  }> {
     const data = node.data || {};
     const config = await this.llmConfig(node);
     if (!config.provider) throw new Error('ReAct Agent 缺少有效的提供商配置');
@@ -508,15 +546,19 @@ export class ExecutorRegistry {
 
     const goal = this.llm.processTemplate(config.prompt, config.inputParams, input);
     const maxSteps = Math.max(1, Math.min(20, intData(data, 'maxSteps', 5)));
-    let toolNames: string[] = Array.isArray(data.tools)
+    const toolNames: string[] = Array.isArray(data.tools)
       ? data.tools.map(String).filter(Boolean)
       : typeof data.tools === 'string'
         ? data.tools.split(',').map((item) => item.trim()).filter(Boolean)
         : [];
     if (text(data.knowledgeBaseId) && !toolNames.includes('knowledge_retrieve')) toolNames.push('knowledge_retrieve');
     if (toolNames.includes('web_search') && !toolNames.includes('web_fetch')) toolNames.push('web_fetch');
-
     const systemPrompt = this.reActSystemPrompt(data, config, toolNames);
+    return { data, config, goal, maxSteps, toolNames, systemPrompt };
+  }
+
+  private async runReAct(node: FlowNode, input: ExecuteResult, progress?: Progress): Promise<ExecuteResult> {
+    const { data, config, goal, maxSteps, systemPrompt } = await this.prepareReAct(node, input);
     const trace: any[] = [];
     const totals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     for (let step = 1; step <= maxSteps; step++) {
@@ -555,6 +597,138 @@ export class ExecutorRegistry {
     }
     const message = `达到最大 ReAct 步数限制: ${maxSteps}`;
     return this.reActOutput(message, trace, totals, true, message);
+  }
+
+  /**
+   * 原生 LangGraph ReAct 子图：
+   *   START -> agent_decide
+   *   agent_decide -- final --> END
+   *   agent_decide -- tool --> tool_execute
+   *   tool_execute -- continue --> agent_decide
+   *   tool_execute -- max_steps --> END
+   * 每一轮决策和工具执行都是独立的图节点，进度通过 SSE 事件逐轮回传。
+   */
+  private async runReActGraph(node: FlowNode, input: ExecuteResult, progress?: Progress): Promise<ExecuteResult> {
+    const { data, config, goal, maxSteps, systemPrompt } = await this.prepareReAct(node, input);
+    const graph: any = new StateGraph(AgentGraphState);
+
+    graph.addNode('agent_decide', async (state: any) => {
+      const step = (state.stepCount || 0) + 1;
+      const userPrompt = jdump({
+        goal: state.goal,
+        currentInput: state.currentInput,
+        previousSteps: state.toolTrace,
+        step,
+        maxSteps: state.maxSteps,
+      });
+      const response = await this.llm.chat(config.provider, config.apiUrl, config.apiKey, config.model, config.temperature, [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ]);
+      const decision = this.parseDecision(response.content);
+      const tokens = {
+        inputTokens: response.inputTokens,
+        outputTokens: response.outputTokens,
+        totalTokens: response.totalTokens,
+      };
+      if (progress) {
+        progress(`ReAct 第 ${step} 步决策: ${decision.action}`, {
+          step,
+          action: decision.action,
+          reasoningSummary: decision.reasoningSummary,
+        });
+      }
+      const item: any = { step, action: decision.action, reasoningSummary: decision.reasoningSummary };
+      if (decision.action === 'final_answer') {
+        item.finalAnswer = decision.finalAnswer;
+        if (progress) progress('ReAct 完成', item);
+        return { ...tokens, stepCount: step, toolTrace: [item], finalAnswer: decision.finalAnswer };
+      }
+      if (decision.action !== 'tool_call') {
+        item.finalAnswer = response.content;
+        return { ...tokens, stepCount: step, toolTrace: [item], finalAnswer: response.content };
+      }
+      return {
+        ...tokens,
+        stepCount: step,
+        pendingToolCall: {
+          step,
+          reasoningSummary: decision.reasoningSummary,
+          toolName: decision.toolName,
+          toolInput: decision.toolInput,
+        },
+      };
+    });
+
+    graph.addNode('tool_execute', async (state: any) => {
+      const pending = state.pendingToolCall;
+      if (!pending) return { pendingToolCall: null };
+      let observation: any;
+      try {
+        observation = await this.callTool(pending.toolName, pending.toolInput, node, data, input);
+      } catch (error: any) {
+        observation = { error: String(error?.message || error), recoverable: true };
+      }
+      const item: any = {
+        step: pending.step,
+        action: 'tool_call',
+        reasoningSummary: pending.reasoningSummary,
+        toolName: pending.toolName,
+        toolInput: pending.toolInput,
+        observation,
+      };
+      if (progress) progress(`ReAct 工具调用: ${pending.toolName}`, item);
+      if ((state.stepCount || 0) >= (state.maxSteps || 5)) {
+        return {
+          pendingToolCall: null,
+          toolTrace: [item],
+          stopReason: 'max_steps',
+          finalAnswer: `达到最大 ReAct 步数限制: ${state.maxSteps || 5}`,
+        };
+      }
+      return { pendingToolCall: null, toolTrace: [item] };
+    });
+
+    graph.addConditionalEdges(
+      'agent_decide',
+      (state: any) => (state.finalAnswer !== null && state.finalAnswer !== undefined ? 'final' : 'tool'),
+      { final: END, tool: 'tool_execute' },
+    );
+    graph.addConditionalEdges(
+      'tool_execute',
+      (state: any) => (state.stopReason === 'max_steps' ? 'stop' : 'continue'),
+      { stop: END, continue: 'agent_decide' },
+    );
+    graph.addEdge(START, 'agent_decide');
+
+    const app = graph.compile();
+    const finalState: any = await app.invoke(
+      {
+        goal,
+        currentInput: input,
+        stepCount: 0,
+        maxSteps,
+        pendingToolCall: null,
+        toolTrace: [],
+        finalAnswer: null,
+        stopReason: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      },
+      { recursionLimit: Math.max(25, maxSteps * 2 + 10) },
+    );
+
+    const trace = finalState.toolTrace || [];
+    const totals = {
+      inputTokens: finalState.inputTokens || 0,
+      outputTokens: finalState.outputTokens || 0,
+      totalTokens: finalState.totalTokens || 0,
+    };
+    const stopReason = finalState.stopReason || null;
+    const reached = stopReason === 'max_steps' || finalState.finalAnswer === null || finalState.finalAnswer === undefined;
+    const answer = finalState.finalAnswer ?? `达到最大 ReAct 步数限制: ${maxSteps}`;
+    return this.reActOutput(answer, trace, totals, reached, stopReason);
   }
 
   private reActSystemPrompt(data: Record<string, any>, config: any, toolNames: string[]): string {

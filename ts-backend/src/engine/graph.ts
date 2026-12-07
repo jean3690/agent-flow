@@ -66,6 +66,7 @@ function resolveNodeInput(
 /**
  * 用 LangGraph 状态图执行工作流：
  * - 每个工作流节点注册为图节点
+ * - ReAct 节点内部再展开为 agent_decide / tool_execute 原生子图
  * - 普通连线用 addEdge 表达（支持并行分支）
  * - condition 节点用 addConditionalEdges 按 sourceHandle 路由
  * - 同一节点的多路输入在执行前按入边合并，保持与 DAG 引擎一致的取数语义
@@ -104,7 +105,7 @@ export async function runWorkflowGraph(
         : undefined;
 
       try {
-        const rawOutput = await executors.get(node.type)(node, nodeInput, progress);
+        const rawOutput = await executors.executeInGraph(node, nodeInput, progress);
         const output = stripRuntime(rawOutput) as Record<string, any>;
         const duration = Date.now() - startedAt;
         results.push({
